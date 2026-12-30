@@ -1,0 +1,15 @@
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+.editor {
+  height: 100%;
+}
+
+/* Let CodeMirror fill the page and scroll inside its own box. */
+.editor .cm-editor {
+  height: 100%;
+}
