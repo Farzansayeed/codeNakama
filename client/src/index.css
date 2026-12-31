@@ -5,11 +5,86 @@ body,
   margin: 0;
 }
 
+body {
+  background: #282c34;
+  color: #abb2bf;
+  font-family: system-ui, -apple-system, 'Segoe UI', sans-serif;
+}
+
+.app {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: #282c34;
+}
+
+.toolbar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  background: #21252b;
+  border-bottom: 1px solid #181a1f;
+}
+
+.toolbar button {
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  padding: 6px 14px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  color: #fff;
+  cursor: pointer;
+}
+
+.toolbar button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.run-button {
+  background: #3f8f5f;
+}
+
+.run-button:hover:not(:disabled) {
+  background: #4aa36d;
+}
+
+.stop-button {
+  background: #3a3f4b;
+  border-color: #4b5263;
+  color: #d7dae0;
+}
+
+.stop-button:hover:not(:disabled) {
+  background: #4b5263;
+}
+
+.status {
+  margin-left: 4px;
+  font-size: 12px;
+  color: #9da5b4;
+}
+
+.status-loading,
+.status-running {
+  color: #e5c07b;
+}
+
+/* The editor takes the remaining height above the output panel. */
+.editor-area {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
 .editor {
   height: 100%;
 }
 
-/* Let CodeMirror fill the page and scroll inside its own box. */
+/* Let CodeMirror fill its area and scroll inside its own box. */
 .editor .cm-editor {
   height: 100%;
 }
@@ -17,4 +92,70 @@ body,
 /* y-codemirror hides remote cursor names until hover; keep them visible. */
 .editor .cm-ySelectionInfo {
   opacity: 1 !important;
+}
+
+.output-panel {
+  flex: 0 0 auto;
+  height: 30vh;
+  min-height: 140px;
+  max-height: 300px;
+  display: flex;
+  flex-direction: column;
+  background: #1b1e24;
+  border-top: 1px solid #3a3f4b;
+}
+
+.output-header {
+  flex: 0 0 auto;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 6px 12px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #7f8797;
+  background: #20242c;
+  border-bottom: 1px solid #2c313a;
+}
+
+.output-note {
+  font-weight: 400;
+  letter-spacing: 0;
+  text-transform: none;
+  color: #e5c07b;
+}
+
+.output-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 8px 12px;
+  font-family: 'Cascadia Code', Consolas, 'Courier New', monospace;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.output-line {
+  min-height: 1.45em;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.output-stdout {
+  color: #d7dae0;
+}
+
+.output-stderr {
+  color: #ff6b6b;
+}
+
+.output-system {
+  color: #e5c07b;
+  font-style: italic;
+}
+
+.output-empty {
+  color: #6b7280;
 }

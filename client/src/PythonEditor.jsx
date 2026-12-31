@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react'
 import { basicSetup } from 'codemirror'
 import { Prec } from '@codemirror/state'
 import { EditorView, keymap } from '@codemirror/view'
@@ -39,9 +39,19 @@ function getUser() {
   }
 }
 
-function PythonEditor() {
+const PythonEditor = forwardRef(function PythonEditor(_props, ref) {
   // React will place the editor's DOM inside this div.
   const editorRef = useRef(null)
+  // The live CodeMirror view, so App can read the code when Run is clicked.
+  const viewRef = useRef(null)
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      getCode: () => viewRef.current?.state.doc.toString() ?? '',
+    }),
+    [],
+  )
 
   useEffect(() => {
     // React StrictMode runs setup → cleanup → setup once in development.
@@ -77,9 +87,11 @@ function PythonEditor() {
         ],
         parent: editorRef.current,
       })
+      viewRef.current = view
 
       // Remove the old editor and connection when the component unmounts.
       cleanup = () => {
+        viewRef.current = null
         view.destroy()
         provider.destroy()
         undoManager.destroy()
@@ -94,6 +106,6 @@ function PythonEditor() {
   }, [])
 
   return <div ref={editorRef} className="editor" />
-}
+})
 
 export default PythonEditor
