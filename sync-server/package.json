@@ -1,0 +1,14 @@
+{
+  "name": "sync-server",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "start": "node src/server.js"
+  },
+  "dependencies": {
+    "@y/websocket-server": "0.1.1",
+    "ws": "^8.18.0",
+    "yjs": "^13.6.33"
+  }
+}

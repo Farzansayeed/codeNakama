@@ -13,3 +13,8 @@ body,
 .editor .cm-editor {
   height: 100%;
 }
+
+/* y-codemirror hides remote cursor names until hover; keep them visible. */
+.editor .cm-ySelectionInfo {
+  opacity: 1 !important;
+}
