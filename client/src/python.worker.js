@@ -98,6 +98,15 @@ self.onmessage = async (event) => {
     try {
       await pyodide.runPythonAsync(code, { globals, filename: 'main.py' })
     } finally {
+      // Partial lines without a newline stay buffered until flushed. fsync makes sure
+      // both streams reach the JS handlers before globals are destroyed.
+      try {
+        pyodide.runPython(
+          'import os, sys; sys.stdout.flush(); sys.stderr.flush(); os.fsync(1); os.fsync(2)',
+        )
+      } catch {
+        // Cleanup is best-effort and must not hide the program's own error.
+      }
       globals.destroy()
     }
   } catch (error) {
