@@ -11,3 +11,8 @@ dist/
 
 # Local tooling
 .serena/
+
+# Python virtual environment and caches
+.venv/
+__pycache__/
+*.py[cod]

@@ -73,6 +73,190 @@ body {
   color: #e5c07b;
 }
 
+.account-area {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.account-name {
+  font-size: 12px;
+  color: #9da5b4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.account-name strong {
+  color: #e6e9ef;
+  font-weight: 600;
+}
+
+.toolbar .logout-button {
+  background: #3a3f4b;
+  border-color: #4b5263;
+  color: #d7dae0;
+  font-size: 12px;
+  padding: 5px 11px;
+}
+
+.toolbar .logout-button:hover:not(:disabled) {
+  background: #4b5263;
+}
+
+.toolbar-error {
+  font-size: 12px;
+  color: #ff8787;
+}
+
+/* Login and register screen */
+.loading-screen {
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #9da5b4;
+  font-size: 14px;
+}
+
+.auth-screen {
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  box-sizing: border-box;
+  background: #282c34;
+}
+
+.auth-card {
+  width: 100%;
+  max-width: 360px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 28px;
+  box-sizing: border-box;
+  background: #21252b;
+  border: 1px solid #3a3f4b;
+  border-radius: 10px;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.35);
+}
+
+.auth-brand {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #61afef;
+}
+
+.auth-card h1 {
+  margin: 0 0 4px;
+  font-size: 22px;
+  color: #e6e9ef;
+}
+
+.auth-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.auth-field label {
+  font-size: 13px;
+  color: #abb2bf;
+}
+
+.auth-field input {
+  font: inherit;
+  font-size: 14px;
+  padding: 9px 10px;
+  border: 1px solid #3a3f4b;
+  border-radius: 5px;
+  background: #1b1e24;
+  color: #e6e9ef;
+  outline: none;
+}
+
+.auth-field input:focus {
+  border-color: #4aa36d;
+  box-shadow: 0 0 0 2px rgba(74, 163, 109, 0.2);
+}
+
+.auth-field input:disabled {
+  opacity: 0.6;
+}
+
+.auth-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: #9da5b4;
+}
+
+.auth-error {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid rgba(255, 107, 107, 0.4);
+  border-radius: 5px;
+  background: rgba(255, 107, 107, 0.1);
+  color: #ff8787;
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.auth-submit {
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  padding: 10px 14px;
+  border: none;
+  border-radius: 5px;
+  background: #3f8f5f;
+  color: #fff;
+  cursor: pointer;
+}
+
+.auth-submit:hover:not(:disabled) {
+  background: #4aa36d;
+}
+
+.auth-submit:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.auth-switch {
+  margin: 4px 0 0;
+  font-size: 13px;
+  text-align: center;
+  color: #9da5b4;
+}
+
+.link-button {
+  font: inherit;
+  margin-left: 6px;
+  padding: 0;
+  border: none;
+  background: none;
+  color: #61afef;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.link-button:hover:not(:disabled) {
+  color: #8cc8ff;
+}
+
+.link-button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 /* The editor takes the remaining height above the output panel. */
 .editor-area {
   flex: 1 1 auto;
