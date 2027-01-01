@@ -13,9 +13,12 @@ const apiProxy = {
 export default defineConfig({
   plugins: [react()],
   server: {
+    // Loopback IPv4 so both localhost and 127.0.0.1 work in the browser.
+    host: '127.0.0.1',
     proxy: apiProxy,
   },
   preview: {
+    host: '127.0.0.1',
     proxy: apiProxy,
   },
   worker: {
