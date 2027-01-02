@@ -63,3 +63,7 @@ export function createRoom(name) {
 export function joinRoom(publicId) {
   return request('/api/rooms/join', { method: 'POST', body: { publicId } })
 }
+
+export function getRoomToken(publicId) {
+  return request('/api/rooms/ws-token', { method: 'POST', body: { publicId } })
+}

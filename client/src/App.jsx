@@ -35,7 +35,8 @@ function parseRoomCode(input) {
   return value
 }
 
-function getSaveStatus(connected, saveStatus) {
+function getSaveStatus(connected, saveStatus, connectionError) {
+  if (connectionError) return { key: 'error', label: connectionError }
   if (!connected) return { key: 'offline', label: 'Reconnecting…' }
   if (saveStatus === 'saved') return { key: 'saved', label: 'Saved' }
   if (saveStatus === 'saving') return { key: 'saving', label: 'Saving…' }
@@ -47,17 +48,23 @@ function Workspace({ user, room, onBack, onLogout }) {
   const editorRef = useRef(null)
   const outputRef = useRef(null)
   const { status, lines, run, stop } = usePythonRunner()
-  const [collab, setCollab] = useState({ connected: false, saveStatus: null })
+  const [collab, setCollab] = useState({
+    connected: false,
+    saveStatus: null,
+    connectionError: null,
+  })
   const [copyLabel, setCopyLabel] = useState('Copy link')
   const [loggingOut, setLoggingOut] = useState(false)
   const [logoutError, setLogoutError] = useState('')
   const isBusy = status !== 'idle'
   const isCapped = lines.length === MAX_OUTPUT_LINES
-  const save = getSaveStatus(collab.connected, collab.saveStatus)
+  const save = getSaveStatus(collab.connected, collab.saveStatus, collab.connectionError)
 
   const handleCollabStatus = useCallback((next) => {
     setCollab((previous) => (
-      previous.connected === next.connected && previous.saveStatus === next.saveStatus
+      previous.connected === next.connected
+      && previous.saveStatus === next.saveStatus
+      && previous.connectionError === next.connectionError
         ? previous
         : next
     ))

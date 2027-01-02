@@ -1,6 +1,11 @@
+import base64
+import hashlib
+import hmac
+import json
 import os
 import re
 import secrets
+import time
 from pathlib import Path
 
 import pymysql
@@ -19,6 +24,11 @@ PASSWORD_MIN_LENGTH = 8
 PASSWORD_MAX_LENGTH = 128
 SECRET_KEY_MIN_LENGTH = 32
 SECRET_KEY_PLACEHOLDER = 'replace-with-a-long-random-string'
+WS_TOKEN_SECRET_MIN_LENGTH = 32
+WS_TOKEN_SECRET_PLACEHOLDER = 'replace-with-a-shared-ws-token-secret'
+WS_TOKEN_TTL_DEFAULT = 60
+WS_TOKEN_TTL_MIN = 1
+WS_TOKEN_TTL_MAX = 3600
 REQUIRED_SETTINGS = (
     'SECRET_KEY',
     'DB_HOST',
@@ -54,6 +64,23 @@ def load_config():
             'Generate one with: python -c "import secrets; print(secrets.token_hex(32))"'
         )
 
+    ws_token_secret = os.getenv('WS_TOKEN_SECRET', '').strip()
+    if not ws_token_secret:
+        raise RuntimeError(
+            'Missing required setting WS_TOKEN_SECRET in server/.env. '
+            'Use the same value as sync-server/.env.'
+        )
+    if ws_token_secret == WS_TOKEN_SECRET_PLACEHOLDER:
+        raise RuntimeError(
+            'WS_TOKEN_SECRET in server/.env is still the example placeholder. '
+            'Generate a random shared secret with: python -c "import secrets; print(secrets.token_hex(32))"'
+        )
+    if len(ws_token_secret) < WS_TOKEN_SECRET_MIN_LENGTH:
+        raise RuntimeError(
+            f'WS_TOKEN_SECRET in server/.env must be at least {WS_TOKEN_SECRET_MIN_LENGTH} characters. '
+            'Generate one with: python -c "import secrets; print(secrets.token_hex(32))"'
+        )
+
     try:
         db_port = int(os.getenv('DB_PORT'))
         if not 1 <= db_port <= 65535:
@@ -68,6 +95,16 @@ def load_config():
     except ValueError:
         raise RuntimeError('DB_POOL_SIZE in server/.env must be a number from 1 to 100.') from None
 
+    try:
+        ws_token_ttl = int(os.getenv('WS_TOKEN_TTL_SECONDS', str(WS_TOKEN_TTL_DEFAULT)))
+        if not WS_TOKEN_TTL_MIN <= ws_token_ttl <= WS_TOKEN_TTL_MAX:
+            raise ValueError
+    except ValueError:
+        raise RuntimeError(
+            f'WS_TOKEN_TTL_SECONDS in server/.env must be a number from '
+            f'{WS_TOKEN_TTL_MIN} to {WS_TOKEN_TTL_MAX}.'
+        ) from None
+
     return {
         'SECRET_KEY': secret_key,
         'DB_HOST': os.getenv('DB_HOST'),
@@ -77,6 +114,8 @@ def load_config():
         'DB_PASSWORD': os.getenv('DB_PASSWORD'),
         'DB_POOL_SIZE': db_pool_size,
         'SESSION_COOKIE_SECURE': env_flag('SESSION_COOKIE_SECURE'),
+        'WS_TOKEN_SECRET': ws_token_secret,
+        'WS_TOKEN_TTL_SECONDS': ws_token_ttl,
     }
 
 
@@ -94,6 +133,8 @@ app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE='Lax',
     SESSION_COOKIE_SECURE=config['SESSION_COOKIE_SECURE'],
+    WS_TOKEN_SECRET=config['WS_TOKEN_SECRET'],
+    WS_TOKEN_TTL_SECONDS=config['WS_TOKEN_TTL_SECONDS'],
     MAX_CONTENT_LENGTH=16 * 1024,
 )
 
@@ -384,6 +425,60 @@ def join_room():
             raise
 
     return jsonify(room=room_to_json(load_room_summary(db, room['id']), user['id'])), 200
+
+
+def create_ws_token(user_id, public_id, *, now=None):
+    issued_at = time.time() if now is None else now
+    payload = {
+        'sub': user_id,
+        'room': public_id,
+        'exp': int(issued_at) + app.config['WS_TOKEN_TTL_SECONDS'],
+    }
+    payload_part = base64.urlsafe_b64encode(
+        json.dumps(payload, separators=(',', ':')).encode('utf-8')
+    ).rstrip(b'=').decode('ascii')
+    signature = hmac.new(
+        app.config['WS_TOKEN_SECRET'].encode('utf-8'),
+        payload_part.encode('ascii'),
+        hashlib.sha256,
+    ).digest()
+    signature_part = base64.urlsafe_b64encode(signature).rstrip(b'=').decode('ascii')
+    return f'{payload_part}.{signature_part}'
+
+
+@app.post('/api/rooms/ws-token')
+def create_room_ws_token():
+    user = get_current_user()
+    if user is None:
+        return jsonify(error='Not logged in.'), 401
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(error='Send a JSON object.'), 400
+
+    public_id = data.get('publicId')
+    if not isinstance(public_id, str) or not public_id.strip():
+        return jsonify(error='Room code is required.'), 400
+    public_id = public_id.strip()
+    if not PUBLIC_ID_PATTERN.fullmatch(public_id):
+        return jsonify(error='That does not look like a room code.'), 400
+
+    with get_db().cursor() as cursor:
+        cursor.execute(
+            'SELECT r.id, m.user_id AS member_id '
+            'FROM rooms r '
+            'LEFT JOIN room_members m ON m.room_id = r.id AND m.user_id = %s '
+            'WHERE r.public_id = %s',
+            (user['id'], public_id),
+        )
+        room = cursor.fetchone()
+    if room is None:
+        return jsonify(error='Room not found.'), 404
+    if room['member_id'] is None:
+        return jsonify(error='You are not a member of this room.'), 403
+
+    token = create_ws_token(user['id'], public_id)
+    return jsonify(token=token, expiresIn=app.config['WS_TOKEN_TTL_SECONDS']), 200
 
 
 if __name__ == '__main__':

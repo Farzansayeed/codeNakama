@@ -7,9 +7,19 @@ import { oneDark } from '@codemirror/theme-one-dark'
 import * as Y from 'yjs'
 import { WebsocketProvider } from 'y-websocket'
 import { yCollab, yUndoManagerKeymap } from 'y-codemirror.next'
+import { getRoomToken } from './api.js'
 
 // Where the sync-server is running (override with VITE_WS_URL if needed).
 const SERVER_URL = import.meta.env.VITE_WS_URL || 'ws://localhost:1234'
+const RECONNECT_MIN_DELAY_MS = 500
+const RECONNECT_MAX_DELAY_MS = 5000
+
+function getConnectionErrorLabel(status) {
+  if (status === 401) return 'Session expired'
+  if (status === 403) return 'No room access'
+  if (status === 404) return 'Room not found'
+  return null
+}
 
 // Colours other tabs use to draw this user's cursor and selection.
 const userColors = [
@@ -54,9 +64,12 @@ const PythonEditor = forwardRef(function PythonEditor({ roomId, cursorName, onSt
       const ydoc = new Y.Doc()
       const ytext = ydoc.getText('code')
 
-      // The provider keeps this Y.Doc in sync with the room on sync-server.
+      // The provider starts disconnected; each connect first fetches a fresh room token.
       const provider = new WebsocketProvider(SERVER_URL, roomId, ydoc, {
         disableBc: true, // send updates through sync-server, not directly between tabs
+        connect: false,
+        // Our reconnect controller fetches a new token first, so stop y-websocket retries.
+        shouldReconnect: () => false,
       })
       // Awareness shares small per-user info (name and colour) for cursors.
       const picked = userColors[Math.floor(Math.random() * userColors.length)]
@@ -65,17 +78,87 @@ const PythonEditor = forwardRef(function PythonEditor({ roomId, cursorName, onSt
         ...picked,
       })
 
+      let disposed = false
+      let reconnectTimer = null
+      let reconnectDelayMs = RECONNECT_MIN_DELAY_MS
+      let tokenFetchInFlight = false
+      let connectionError = null
+
       // The server publishes save progress as an awareness field on its own state.
       function reportStatus() {
         let saveStatus = null
         for (const state of provider.awareness.getStates().values()) {
           if (state && typeof state.saveStatus === 'string') saveStatus = state.saveStatus
         }
-        onStatusRef.current?.({ connected: provider.wsconnected, saveStatus })
+        onStatusRef.current?.({
+          connected: provider.wsconnected,
+          saveStatus,
+          connectionError,
+        })
       }
+
+      function clearReconnectTimer() {
+        clearTimeout(reconnectTimer)
+        reconnectTimer = null
+      }
+
+      function scheduleReconnect() {
+        if (disposed || reconnectTimer !== null || tokenFetchInFlight) return
+        const delay = reconnectDelayMs
+        reconnectDelayMs = Math.min(reconnectDelayMs * 2, RECONNECT_MAX_DELAY_MS)
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = null
+          attemptConnect()
+        }, delay)
+      }
+
+      async function attemptConnect() {
+        if (disposed || tokenFetchInFlight) return
+        if (provider.ws !== null || provider.wsconnected) return
+        tokenFetchInFlight = true
+        clearReconnectTimer()
+        let shouldRetry = false
+        try {
+          const { token } = await getRoomToken(roomId)
+          if (disposed) return
+          connectionError = null
+          provider.params = { token }
+          provider.shouldConnect = true
+          provider.connect()
+        } catch (error) {
+          if (disposed) return
+          const label = getConnectionErrorLabel(error.status)
+          if (label) {
+            connectionError = label
+            provider.shouldConnect = false
+          } else {
+            shouldRetry = true
+          }
+        } finally {
+          tokenFetchInFlight = false
+        }
+        if (disposed) return
+        if (shouldRetry) scheduleReconnect()
+        reportStatus()
+      }
+
+      function handleConnectionClose() {
+        if (disposed) return
+        provider.shouldConnect = false
+        scheduleReconnect()
+        reportStatus()
+      }
+
+      function handleSync(isSynced) {
+        if (isSynced) reconnectDelayMs = RECONNECT_MIN_DELAY_MS
+      }
+
       provider.on('status', reportStatus)
+      provider.on('connection-close', handleConnectionClose)
+      provider.on('sync', handleSync)
       provider.awareness.on('change', reportStatus)
       reportStatus()
+      attemptConnect()
 
       // UndoManager records only this tab's edits, not edits from other tabs.
       const undoManager = new Y.UndoManager(ytext)
@@ -100,8 +183,12 @@ const PythonEditor = forwardRef(function PythonEditor({ roomId, cursorName, onSt
 
       // Remove the old editor and connection when the component unmounts.
       cleanup = () => {
+        disposed = true
+        clearReconnectTimer()
         viewRef.current = null
         provider.off('status', reportStatus)
+        provider.off('connection-close', handleConnectionClose)
+        provider.off('sync', handleSync)
         provider.awareness.off('change', reportStatus)
         view.destroy()
         provider.destroy()

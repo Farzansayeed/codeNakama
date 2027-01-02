@@ -12,9 +12,43 @@ import {
   setPersistence,
   setupWSConnection,
 } from '@y/websocket-server/utils'
+import { verifyWsToken } from './ws-token.js'
 
 const ENV_FILE = fileURLToPath(new URL('../.env', import.meta.url))
 const PUBLIC_ID_PATTERN = /^[A-Za-z0-9_-]{16}$/
+const WS_TOKEN_SECRET_MIN_LENGTH = 32
+const WS_TOKEN_SECRET_PLACEHOLDER = 'replace-with-a-shared-ws-token-secret'
+
+function validateTokenSecret(secret, label) {
+  if (typeof secret !== 'string' || secret.length < WS_TOKEN_SECRET_MIN_LENGTH) {
+    throw new Error(`${label} must be a string of at least ${WS_TOKEN_SECRET_MIN_LENGTH} characters`)
+  }
+  if (secret === WS_TOKEN_SECRET_PLACEHOLDER) {
+    throw new Error(`${label} must not be the example placeholder`)
+  }
+}
+
+function validateAllowedOrigins(origins, label) {
+  if (!Array.isArray(origins) || origins.length === 0) {
+    throw new Error(`${label} must be a non-empty list of browser origins`)
+  }
+  for (const origin of origins) {
+    if (typeof origin !== 'string') {
+      throw new Error(`${label} entries must be strings`)
+    }
+    let parsed
+    try {
+      parsed = new URL(origin)
+    } catch {
+      throw new Error(`${label} entry is not a valid origin: ${origin}`)
+    }
+    if (!/^https?:$/.test(parsed.protocol) || parsed.origin !== origin) {
+      throw new Error(
+        `${label} entry must be an origin only (scheme, host, optional port, no trailing slash): ${origin}`,
+      )
+    }
+  }
+}
 
 // Starting text inserted only when a room has no saved state row yet.
 const starterCode = `def greet(name):
@@ -89,6 +123,8 @@ export function createMysqlStore({
 
 export function createSyncServer({
   store,
+  tokenSecret,
+  allowedOrigins,
   host = 'localhost',
   port = 1234,
   saveDebounceMs = 1000,
@@ -99,9 +135,12 @@ export function createSyncServer({
   logger = console,
 } = {}) {
   if (!store) throw new Error('createSyncServer requires a store')
+  validateTokenSecret(tokenSecret, 'tokenSecret')
+  validateAllowedOrigins(allowedOrigins, 'allowedOrigins')
   if (saveMaxDelayMs < saveDebounceMs) {
     throw new Error('saveMaxDelayMs must be at least saveDebounceMs')
   }
+  const allowedOriginSet = new Set(allowedOrigins)
 
   // docName -> { roomId, state, fromPending } waiting for bindState.
   const preloaded = new Map()
@@ -131,10 +170,32 @@ export function createSyncServer({
   }
 
   function rejectUpgrade(socket, status) {
-    const reason = status === 404 ? 'Not Found' : status === 503 ? 'Service Unavailable' : 'Bad Request'
+    const reasons = {
+      400: 'Bad Request',
+      401: 'Unauthorized',
+      403: 'Forbidden',
+      404: 'Not Found',
+      503: 'Service Unavailable',
+    }
+    const reason = reasons[status] || 'Bad Request'
     if (socket.destroyed) return
     socket.on('error', () => {})
     socket.end(`HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`)
+  }
+
+  function authorizeUpgrade(request, docName) {
+    const origin = request.headers.origin
+    if (typeof origin !== 'string' || !allowedOriginSet.has(origin)) return 403
+    let token = null
+    try {
+      const url = new URL(request.url || '', 'http://localhost')
+      const tokens = url.searchParams.getAll('token')
+      token = tokens.length === 1 ? tokens[0] : null
+    } catch {
+      token = null
+    }
+    if (!verifyWsToken(token, { secret: tokenSecret, room: docName })) return 401
+    return 0
   }
 
   function createRoomState(roomId) {
@@ -485,6 +546,11 @@ export function createSyncServer({
       rejectUpgrade(socket, 404)
       return
     }
+    const rejectedStatus = authorizeUpgrade(request, docName)
+    if (rejectedStatus) {
+      rejectUpgrade(socket, rejectedStatus)
+      return
+    }
     if (docs.has(docName)) {
       try {
         completeUpgrade(docName, request, socket, head)
@@ -660,7 +726,7 @@ function loadEnvFile() {
   if (existsSync(ENV_FILE)) process.loadEnvFile(ENV_FILE)
 }
 
-function readConfig(env = process.env) {
+export function readConfig(env = process.env) {
   const required = ['DB_HOST', 'DB_PORT', 'DB_USER', 'DB_NAME', 'DB_PASSWORD']
   const missing = required.filter((name) => !String(env[name] ?? '').trim())
   if (missing.length > 0) {
@@ -685,9 +751,30 @@ function readConfig(env = process.env) {
     throw new Error('DB_POOL_SIZE must be a number from 1 to 100.')
   }
 
+  const tokenSecret = String(env.WS_TOKEN_SECRET ?? '').trim()
+  if (!tokenSecret) {
+    throw new Error(
+      'Missing required setting WS_TOKEN_SECRET in sync-server/.env. '
+      + 'Use the same value as server/.env.',
+    )
+  }
+  validateTokenSecret(tokenSecret, 'WS_TOKEN_SECRET')
+
+  const originsRaw = String(env.ALLOWED_ORIGINS ?? '').trim()
+  if (!originsRaw) {
+    throw new Error(
+      'Missing required setting ALLOWED_ORIGINS in sync-server/.env. '
+      + 'List the browser origins allowed to connect, comma-separated, without trailing slashes.',
+    )
+  }
+  const allowedOrigins = originsRaw.split(',').map((origin) => origin.trim()).filter(Boolean)
+  validateAllowedOrigins(allowedOrigins, 'ALLOWED_ORIGINS')
+
   return {
     host: env.HOST || 'localhost',
     port: parsePort('PORT', env.PORT, 1234),
+    tokenSecret,
+    allowedOrigins,
     db: {
       host: env.DB_HOST,
       port: parsePort('DB_PORT', env.DB_PORT),
@@ -703,7 +790,13 @@ async function main() {
   loadEnvFile()
   const config = readConfig()
   const store = createMysqlStore(config.db)
-  const server = createSyncServer({ store, host: config.host, port: config.port })
+  const server = createSyncServer({
+    store,
+    host: config.host,
+    port: config.port,
+    tokenSecret: config.tokenSecret,
+    allowedOrigins: config.allowedOrigins,
+  })
   await server.listen()
   console.log(`sync server running at ws://${config.host}:${config.port}`)
 

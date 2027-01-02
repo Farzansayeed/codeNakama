@@ -1,12 +1,18 @@
 """Room API tests. Run against a disposable *_test database, never code_editor."""
 
+import base64
+import hashlib
+import hmac
+import json
 import os
 import re
 import secrets
 import sys
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest import mock
 
 import pymysql
 
@@ -239,6 +245,155 @@ class RoomApiTests(unittest.TestCase):
         for status, payload in results:
             self.assertEqual(status, 200)
             self.assertEqual(payload['rooms'][0]['publicId'], room['publicId'])
+
+    def decode_token(self, token):
+        self.assertEqual(token.count('.'), 1, token)
+        payload_part, signature_part = token.split('.')
+        self.assertRegex(payload_part, r'^[A-Za-z0-9_-]+$')
+        self.assertRegex(signature_part, r'^[A-Za-z0-9_-]+$')
+
+        def unb64(value):
+            return base64.urlsafe_b64decode(value + '=' * (-len(value) % 4))
+
+        return payload_part, unb64(signature_part), json.loads(unb64(payload_part).decode('utf-8'))
+
+    def test_ws_token_requires_login_and_valid_input(self):
+        room = self.create_room(self.alice)
+        logged_out = app.test_client()
+        response = logged_out.post('/api/rooms/ws-token', json={'publicId': room['publicId']})
+        self.assertEqual(response.status_code, 401)
+
+        for body, expected in [
+            ({}, 400),
+            ({'publicId': ''}, 400),
+            ({'publicId': '   '}, 400),
+            ({'publicId': 'short'}, 400),
+            ({'publicId': 'a' * 17}, 400),
+            ({'publicId': '!' * 16}, 400),
+            ({'publicId': 1234567890123456}, 400),
+            (['x'], 400),
+        ]:
+            with self.subTest(body=body):
+                response = self.alice.post('/api/rooms/ws-token', json=body)
+                self.assertEqual(response.status_code, expected)
+                self.assertIn('error', response.get_json())
+        response = self.alice.post('/api/rooms/ws-token', data='publicId=x', content_type='text/plain')
+        self.assertEqual(response.status_code, 400)
+
+    def test_ws_token_only_for_room_members_and_unknown_room_is_404(self):
+        room = self.create_room(self.alice)
+        public_id = room['publicId']
+        unknown_id = secrets.token_urlsafe(12)
+        self.assertNotEqual(unknown_id, public_id)
+
+        self.assertEqual(
+            self.bob.post('/api/rooms/ws-token', json={'publicId': public_id}).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.bob.post('/api/rooms/ws-token', json={'publicId': unknown_id}).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.alice.post('/api/rooms/ws-token', json={'publicId': unknown_id}).status_code,
+            404,
+        )
+
+        before = int(time.time())
+        owner_response = self.alice.post('/api/rooms/ws-token', json={'publicId': public_id})
+        after = int(time.time())
+        self.assertEqual(owner_response.status_code, 200)
+        owner_body = owner_response.get_json()
+        self.assertEqual(set(owner_body), {'token', 'expiresIn'})
+        self.assertEqual(owner_body['expiresIn'], 60)
+
+        payload_part, signature, payload = self.decode_token(owner_body['token'])
+        self.assertEqual(set(payload), {'sub', 'room', 'exp'})
+        self.assertEqual(payload['sub'], self.alice_id)
+        self.assertEqual(payload['room'], public_id)
+        self.assertIsInstance(payload['exp'], int)
+        self.assertGreaterEqual(payload['exp'], before + 60)
+        self.assertLessEqual(payload['exp'], after + 60)
+        expected_signature = hmac.new(
+            app.config['WS_TOKEN_SECRET'].encode('utf-8'),
+            payload_part.encode('ascii'),
+            hashlib.sha256,
+        ).digest()
+        self.assertEqual(signature, expected_signature)
+
+        joined = self.bob.post('/api/rooms/join', json={'publicId': public_id})
+        self.assertEqual(joined.status_code, 200)
+        member_response = self.bob.post('/api/rooms/ws-token', json={'publicId': f'  {public_id}  '})
+        self.assertEqual(member_response.status_code, 200)
+        member_body = member_response.get_json()
+        _, _, member_payload = self.decode_token(member_body['token'])
+        self.assertEqual(member_payload['sub'], self.bob_id)
+        self.assertEqual(member_payload['room'], public_id)
+        self.assertNotEqual(member_body['token'], owner_body['token'])
+
+    def test_ws_token_ttl_uses_configured_seconds(self):
+        room = self.create_room(self.alice)
+        original_ttl = app.config['WS_TOKEN_TTL_SECONDS']
+        try:
+            app.config['WS_TOKEN_TTL_SECONDS'] = 7
+            before = int(time.time())
+            response = self.alice.post('/api/rooms/ws-token', json={'publicId': room['publicId']})
+            after = int(time.time())
+        finally:
+            app.config['WS_TOKEN_TTL_SECONDS'] = original_ttl
+        self.assertEqual(response.status_code, 200)
+        body = response.get_json()
+        self.assertEqual(body['expiresIn'], 7)
+        _, _, payload = self.decode_token(body['token'])
+        self.assertGreaterEqual(payload['exp'], before + 7)
+        self.assertLessEqual(payload['exp'], after + 7)
+
+
+class TokenConfigTests(unittest.TestCase):
+    BASE_ENV = {
+        'SECRET_KEY': 's' * 32,
+        'DB_HOST': '127.0.0.1',
+        'DB_PORT': '3306',
+        'DB_USER': 'editor_app',
+        'DB_NAME': 'code_editor',
+        'DB_PASSWORD': 'db-password',
+        'WS_TOKEN_SECRET': 'w' * 40,
+    }
+
+    def env_with(self, **overrides):
+        env = dict(self.BASE_ENV)
+        for key, value in overrides.items():
+            if value is None:
+                env.pop(key, None)
+            else:
+                env[key] = value
+        return env
+
+    def test_load_config_requires_valid_ws_token_secret_and_ttl(self):
+        from app import load_config
+
+        with mock.patch.dict(os.environ, self.env_with(), clear=True):
+            loaded = load_config()
+        self.assertEqual(loaded['WS_TOKEN_SECRET'], self.BASE_ENV['WS_TOKEN_SECRET'])
+        self.assertEqual(loaded['WS_TOKEN_TTL_SECONDS'], 60)
+
+        cases = [
+            ({'WS_TOKEN_SECRET': None}, 'WS_TOKEN_SECRET'),
+            ({'WS_TOKEN_SECRET': '   '}, 'WS_TOKEN_SECRET'),
+            ({'WS_TOKEN_SECRET': 'replace-with-a-shared-ws-token-secret'}, 'WS_TOKEN_SECRET'),
+            ({'WS_TOKEN_SECRET': 'short'}, 'WS_TOKEN_SECRET'),
+            ({'WS_TOKEN_TTL_SECONDS': '0'}, 'WS_TOKEN_TTL_SECONDS'),
+            ({'WS_TOKEN_TTL_SECONDS': '3601'}, 'WS_TOKEN_TTL_SECONDS'),
+            ({'WS_TOKEN_TTL_SECONDS': 'abc'}, 'WS_TOKEN_TTL_SECONDS'),
+        ]
+        for overrides, name in cases:
+            with self.subTest(overrides=overrides):
+                with mock.patch.dict(os.environ, self.env_with(**overrides), clear=True):
+                    with self.assertRaisesRegex(RuntimeError, name):
+                        load_config()
+
+        with mock.patch.dict(os.environ, self.env_with(WS_TOKEN_TTL_SECONDS='45'), clear=True):
+            self.assertEqual(load_config()['WS_TOKEN_TTL_SECONDS'], 45)
 
 
 if __name__ == '__main__':

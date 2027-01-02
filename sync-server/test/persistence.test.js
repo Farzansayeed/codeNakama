@@ -1,12 +1,18 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { createHmac } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import * as Y from 'yjs'
 import WebSocket from 'ws'
 import { WebsocketProvider } from 'y-websocket'
-import { createSyncServer } from '../src/server.js'
+import { createSyncServer, readConfig } from '../src/server.js'
+import { signWsToken, verifyWsToken } from '../src/ws-token.js'
 
 const quietLogger = { error: () => {} }
+const TEST_ORIGIN = 'http://localhost:5173'
+const TEST_SECRET = 'test-token-secret-0123456789abcdef0123456789abcdef'
+const CROSS_SECRET = 'shared-secret-for-cross-language-test-123456'
+const CROSS_TOKEN = 'eyJzdWIiOjQyLCJyb29tIjoiQWJDZEVmR2hJaktsTW5PcCIsImV4cCI6MTcwMDAwMDA2MH0.T1PWDOcB3WDJg0I5ZLodZrLH9ivG_blRW3-GTW7GURc'
 
 class FakeStore {
   constructor(rooms = []) {
@@ -83,6 +89,8 @@ async function waitFor(check, message, { timeout = 3000, interval = 10 } = {}) {
 async function startServer(store, options = {}) {
   const server = createSyncServer({
     store,
+    tokenSecret: TEST_SECRET,
+    allowedOrigins: [TEST_ORIGIN],
     host: '127.0.0.1',
     port: 0,
     saveDebounceMs: 30,
@@ -96,14 +104,74 @@ async function startServer(store, options = {}) {
   return { server, url: `ws://127.0.0.1:${address.port}` }
 }
 
-function openClient(url, name) {
+function nowSeconds() {
+  return Math.floor(Date.now() / 1000)
+}
+
+function mintToken(publicId, {
+  userId = 1,
+  secret = TEST_SECRET,
+  expiresIn = 60,
+  at = nowSeconds(),
+} = {}) {
+  return signWsToken({ userId, room: publicId, expiresAt: at + expiresIn }, secret)
+}
+
+function originWebSocket(origin) {
+  return class extends WebSocket {
+    constructor(url, protocols) {
+      if (origin === undefined) {
+        super(url)
+      } else if (protocols === undefined) {
+        super(url, { origin })
+      } else {
+        super(url, protocols, { origin })
+      }
+    }
+  }
+}
+
+function openClient(url, name, { userId = 1, token, origin = TEST_ORIGIN } = {}) {
   const doc = new Y.Doc()
   const provider = new WebsocketProvider(url, name, doc, {
     disableBc: true,
-    WebSocketPolyfill: WebSocket,
+    WebSocketPolyfill: originWebSocket(origin),
+    params: { token: token ?? mintToken(name, { userId }) },
     maxBackoffTime: 40,
   })
   return { doc, provider, text: doc.getText('code') }
+}
+
+function rawWsStatus(url, name, options = {}) {
+  const { token } = options
+  const origin = 'origin' in options ? options.origin : TEST_ORIGIN
+  const target = token === undefined
+    ? `${url}/${name}`
+    : `${url}/${name}?token=${encodeURIComponent(token)}`
+  return new Promise((resolve, reject) => {
+    const ws = origin === undefined ? new WebSocket(target) : new WebSocket(target, { origin })
+    ws.once('unexpected-response', (_request, response) => {
+      response.resume()
+      resolve(response.statusCode)
+    })
+    ws.once('open', () => {
+      ws.close()
+      reject(new Error('unexpected open'))
+    })
+    ws.once('error', () => {})
+  })
+}
+
+function signRawPayload(payload, secret = TEST_SECRET) {
+  const payloadPart = Buffer.from(
+    typeof payload === 'string' ? payload : JSON.stringify(payload),
+  ).toString('base64url')
+  const signature = createHmac('sha256', secret).update(payloadPart).digest('base64url')
+  return `${payloadPart}.${signature}`
+}
+
+function flipStart(value) {
+  return `${value[0] === 'A' ? 'B' : 'A'}${value.slice(1)}`
 }
 
 async function waitForSync(provider, timeout = 2000) {
@@ -185,7 +253,8 @@ test('crash before first save reseeds deterministically and merges without dupli
   const doc = new Y.Doc()
   const provider1 = new WebsocketProvider(first.url, publicId, doc, {
     disableBc: true,
-    WebSocketPolyfill: WebSocket,
+    WebSocketPolyfill: originWebSocket(TEST_ORIGIN),
+    params: { token: mintToken(publicId) },
     maxBackoffTime: 40,
   })
   try {
@@ -202,7 +271,8 @@ test('crash before first save reseeds deterministically and merges without dupli
   const second = await startServer(store)
   const provider2 = new WebsocketProvider(second.url, publicId, doc, {
     disableBc: true,
-    WebSocketPolyfill: WebSocket,
+    WebSocketPolyfill: originWebSocket(TEST_ORIGIN),
+    params: { token: mintToken(publicId) },
     maxBackoffTime: 40,
   })
   try {
@@ -229,14 +299,16 @@ test('slow load blocks first sync until saved state is applied and is shared by 
   const clients = []
   try {
     const started = Date.now()
+    const token = mintToken(publicId)
+    const target = `${url}/${publicId}?token=${encodeURIComponent(token)}`
     const raws = await Promise.all([
       new Promise((resolve, reject) => {
-        const ws = new WebSocket(`${url}/${publicId}`)
+        const ws = new WebSocket(target, { origin: TEST_ORIGIN })
         ws.once('open', () => resolve(ws))
         ws.once('error', reject)
       }),
       new Promise((resolve, reject) => {
-        const ws = new WebSocket(`${url}/${publicId}`)
+        const ws = new WebSocket(target, { origin: TEST_ORIGIN })
         ws.once('open', () => resolve(ws))
         ws.once('error', reject)
       }),
@@ -264,12 +336,7 @@ test('unknown rooms get 404 and load failures get 503 without seeding', async ()
   store.failLoads = true
   const { server, url } = await startServer(store)
   try {
-    const statusFor = (publicId) => new Promise((resolve, reject) => {
-      const ws = new WebSocket(`${url}/${publicId}`)
-      ws.once('unexpected-response', (_request, response) => resolve(response.statusCode))
-      ws.once('open', () => reject(new Error('unexpected open')))
-      ws.once('error', () => {})
-    })
+    const statusFor = (publicId) => rawWsStatus(url, publicId, { token: mintToken(publicId) })
     assert.equal(await statusFor(broken), 503)
     assert.equal(await statusFor(missing), 503)
     store.failLoads = false
@@ -511,4 +578,270 @@ test('a snapshot queued during an in-flight save is written next and never overw
     closeClient(client)
     await server.close()
   }
+})
+
+test('ws tokens match the Python signer and verify signature, expiry, and room', () => {
+  assert.equal(
+    signWsToken({ userId: 42, room: 'AbCdEfGhIjKlMnOp', expiresAt: 1700000060 }, CROSS_SECRET),
+    CROSS_TOKEN,
+  )
+  assert.equal(
+    verifyWsToken(CROSS_TOKEN, {
+      secret: CROSS_SECRET,
+      room: 'AbCdEfGhIjKlMnOp',
+      nowSeconds: 1700000060 - 1,
+    }),
+    true,
+  )
+  assert.equal(
+    verifyWsToken(CROSS_TOKEN, {
+      secret: CROSS_SECRET,
+      room: 'AbCdEfGhIjKlMnOp',
+      nowSeconds: 1700000060,
+    }),
+    false,
+    'expired at exp',
+  )
+  assert.equal(
+    verifyWsToken(CROSS_TOKEN, {
+      secret: CROSS_SECRET,
+      room: 'AbCdEfGhIjKlMo',
+      nowSeconds: 1700000000,
+    }),
+    false,
+    'wrong room',
+  )
+  assert.equal(
+    verifyWsToken(CROSS_TOKEN, {
+      secret: `${CROSS_SECRET}x`,
+      room: 'AbCdEfGhIjKlMnOp',
+      nowSeconds: 1700000000,
+    }),
+    false,
+    'wrong secret',
+  )
+})
+
+test('verifyWsToken rejects malformed tokens and bad claims with valid signatures', () => {
+  const room = 'AbCdEfGhIjKlMnOp'
+  const now = 1700000000
+  const verify = (token, nowSeconds = now) => verifyWsToken(token, {
+    secret: TEST_SECRET,
+    room,
+    nowSeconds,
+  })
+
+  const validToken = signRawPayload({ sub: 7, room, exp: now + 10 })
+  assert.equal(verify(validToken), true)
+  assert.equal(verify(validToken, now + 10), false)
+
+  const badClaims = [
+    { sub: 0, room, exp: now + 10 },
+    { sub: -1, room, exp: now + 10 },
+    { sub: 1.5, room, exp: now + 10 },
+    { sub: '7', room, exp: now + 10 },
+    { sub: 7, room: 'OtherRoom1234567', exp: now + 10 },
+    { sub: 7, room, exp: now },
+    { sub: 7, room, exp: now + 1.5 },
+    { sub: 7, room, exp: String(now + 10) },
+  ]
+  for (const payload of badClaims) {
+    assert.equal(verify(signRawPayload(payload)), false, JSON.stringify(payload))
+  }
+  assert.equal(verify(signRawPayload('{not json')), false)
+  assert.equal(verify(signRawPayload('[1,2,3]')), false)
+  assert.equal(verify(signRawPayload('null')), false)
+
+  for (const bad of [
+    undefined,
+    null,
+    '',
+    'abc',
+    'a.b',
+    'a.b.c',
+    `${validToken}.extra`,
+    `${CROSS_TOKEN}x`,
+    123,
+    {},
+    'a!b.c',
+  ]) {
+    assert.equal(verify(bad), false, String(bad))
+  }
+
+  const [payloadPart, signature] = validToken.split('.')
+  assert.equal(verify(`${flipStart(payloadPart)}.${signature}`), false, 'tampered payload')
+  assert.equal(verify(`${payloadPart}.${flipStart(signature)}`), false, 'tampered signature')
+})
+
+test('sync server rejects bad Origin and invalid tokens before loading or seeding', async (t) => {
+  const publicId = roomName('authreject')
+  const store = new FakeStore([{ publicId, roomId: 21 }])
+  const { server, url } = await startServer(store)
+  const now = nowSeconds()
+  try {
+    const validToken = mintToken(publicId, { userId: 9, at: now, expiresIn: 300 })
+    const cases = [
+      ['missing Origin', validToken, undefined, 403],
+      ['foreign Origin', validToken, 'http://evil.example', 403],
+      ['Origin with trailing slash', validToken, `${TEST_ORIGIN}/`, 403],
+      ['missing token', undefined, TEST_ORIGIN, 401],
+      ['empty token', '', TEST_ORIGIN, 401],
+      ['malformed token', 'not-a-token', TEST_ORIGIN, 401],
+      ['three token parts', 'a.b.c', TEST_ORIGIN, 401],
+      ['wrong secret', mintToken(publicId, { secret: `wrong-${'x'.repeat(40)}`, at: now }), TEST_ORIGIN, 401],
+      ['wrong room', mintToken(roomName('other'), { at: now }), TEST_ORIGIN, 401],
+      ['expired token', mintToken(publicId, { at: now - 120, expiresIn: 60 }), TEST_ORIGIN, 401],
+      ['expires exactly now', signWsToken({ userId: 9, room: publicId, expiresAt: now }, TEST_SECRET), TEST_ORIGIN, 401],
+      [
+        'tampered signature',
+        (() => {
+          const [payloadPart, signature] = validToken.split('.')
+          return `${payloadPart}.${flipStart(signature)}`
+        })(),
+        TEST_ORIGIN,
+        401,
+      ],
+      [
+        'tampered payload',
+        (() => {
+          const [payloadPart, signature] = validToken.split('.')
+          return `${flipStart(payloadPart)}.${signature}`
+        })(),
+        TEST_ORIGIN,
+        401,
+      ],
+    ]
+
+    for (const [name, token, origin, expectedStatus] of cases) {
+      await t.test(name, async () => {
+        assert.equal(await rawWsStatus(url, publicId, { token, origin }), expectedStatus)
+        assert.equal(store.loadCalls.length, 0, 'rejected handshake did not load')
+        assert.equal(store.saveCalls.length, 0, 'rejected handshake did not save')
+        assert.equal(server.docs.size, 0, 'rejected handshake created no doc')
+        assert.equal(store.rooms.get(publicId).state, null, 'rejected handshake did not seed')
+      })
+    }
+
+    await t.test('valid token and Origin connects', async () => {
+      const client = openClient(url, publicId, { userId: 9 })
+      try {
+        await waitForSync(client.provider)
+        assert.match(client.text.toString(), /^def greet\(name\):/)
+        assert.equal(store.loadCalls.length, 1)
+      } finally {
+        closeClient(client)
+        await waitFor(() => server.docs.size === 0, 'doc unload')
+      }
+    })
+  } finally {
+    await server.close()
+  }
+})
+
+test('resident rooms re-check credentials on every upgrade and logs hide tokens and URLs', async () => {
+  const publicId = roomName('resident')
+  const broken = roomName('brokenlog')
+  const store = new FakeStore([
+    { publicId, roomId: 31 },
+    { publicId: broken, roomId: 32 },
+  ])
+  const logs = []
+  const logger = {
+    error: (...args) => logs.push(args.map((value) => String(value)).join(' ')),
+  }
+  const { server, url } = await startServer(store, { logger })
+  const client = openClient(url, publicId)
+  try {
+    await waitForSync(client.provider)
+    assert.equal(store.loadCalls.length, 1)
+
+    const goodToken = mintToken(publicId)
+    const fullUrl = `${url}/${publicId}?token=${encodeURIComponent(goodToken)}`
+    assert.equal(await rawWsStatus(url, publicId, { token: `${goodToken}x` }), 401)
+    assert.equal(await rawWsStatus(url, publicId, { token: goodToken, origin: 'http://evil.example' }), 403)
+    assert.equal(await rawWsStatus(url, publicId, { origin: TEST_ORIGIN }), 401)
+    assert.equal(store.loadCalls.length, 1, 'resident rejections never call loadState')
+    assert.equal(server.docs.size, 1)
+    assert.equal(logs.length, 0, 'auth rejections are silent')
+    assert.ok(!logs.join('\n').includes(fullUrl))
+
+    const second = openClient(url, publicId)
+    try {
+      await waitForSync(second.provider)
+      assert.match(second.text.toString(), /^def greet\(name\):/)
+      assert.equal(store.loadCalls.length, 1, 'valid resident connection reuses doc')
+    } finally {
+      closeClient(second)
+    }
+
+    store.failLoads = true
+    const brokenToken = mintToken(broken)
+    assert.equal(await rawWsStatus(url, broken, { token: brokenToken }), 503)
+    store.failLoads = false
+    const logText = logs.join('\n')
+    assert.match(logText, /failed to load/)
+    assert.ok(!logText.includes(brokenToken), 'token not logged')
+    assert.ok(!logText.includes('?token='), 'query string not logged')
+    assert.ok(!logText.includes('ws://'), 'connection URL not logged')
+  } finally {
+    closeClient(client)
+    await server.close()
+  }
+})
+
+test('sync server requires strong token secret and Origin allowlist configuration', () => {
+  const store = new FakeStore()
+  assert.throws(() => createSyncServer({ store }), /tokenSecret/i)
+  assert.throws(
+    () => createSyncServer({ store, tokenSecret: 'short', allowedOrigins: [TEST_ORIGIN] }),
+    /tokenSecret/i,
+  )
+  assert.throws(
+    () => createSyncServer({
+      store,
+      tokenSecret: 'replace-with-a-shared-ws-token-secret',
+      allowedOrigins: [TEST_ORIGIN],
+    }),
+    /tokenSecret/i,
+  )
+  assert.throws(
+    () => createSyncServer({ store, tokenSecret: TEST_SECRET, allowedOrigins: [] }),
+    /allowedOrigins/i,
+  )
+  assert.throws(
+    () => createSyncServer({ store, tokenSecret: TEST_SECRET, allowedOrigins: TEST_ORIGIN }),
+    /allowedOrigins/i,
+  )
+  assert.throws(
+    () => createSyncServer({ store, tokenSecret: TEST_SECRET, allowedOrigins: ['not a url'] }),
+    /allowedOrigins/i,
+  )
+
+  const baseEnv = {
+    DB_HOST: '127.0.0.1',
+    DB_PORT: '3306',
+    DB_USER: 'editor_app',
+    DB_NAME: 'code_editor',
+    DB_PASSWORD: 'db-password',
+  }
+  assert.throws(() => readConfig(baseEnv), /WS_TOKEN_SECRET/)
+  assert.throws(
+    () => readConfig({ ...baseEnv, WS_TOKEN_SECRET: TEST_SECRET }),
+    /ALLOWED_ORIGINS/,
+  )
+  assert.throws(
+    () => readConfig({
+      ...baseEnv,
+      WS_TOKEN_SECRET: TEST_SECRET,
+      ALLOWED_ORIGINS: `${TEST_ORIGIN}/`,
+    }),
+    /ALLOWED_ORIGINS/,
+  )
+  const config = readConfig({
+    ...baseEnv,
+    WS_TOKEN_SECRET: TEST_SECRET,
+    ALLOWED_ORIGINS: `${TEST_ORIGIN}, http://127.0.0.1:4173`,
+  })
+  assert.equal(config.tokenSecret, TEST_SECRET)
+  assert.deepEqual(config.allowedOrigins, [TEST_ORIGIN, 'http://127.0.0.1:4173'])
 })

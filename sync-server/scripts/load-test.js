@@ -7,6 +7,7 @@ import WebSocket from 'ws'
 import * as Y from 'yjs'
 import { WebsocketProvider } from 'y-websocket'
 import { createMysqlStore, createSyncServer } from '../src/server.js'
+import { signWsToken } from '../src/ws-token.js'
 
 // 100 concurrent users across 20 rooms (5 clients per room).
 const ROOMS = 20
@@ -16,6 +17,8 @@ const EDIT_INTERVAL_MS = 200
 const STARTER_SNIPPET = 'def greet(name):'
 const TOTAL_CLIENTS = ROOMS * CLIENTS_PER_ROOM
 const TOTAL_EDITS = TOTAL_CLIENTS * ROUNDS
+const TOKEN_SECRET = randomBytes(32).toString('hex')
+const ALLOWED_ORIGIN = 'http://localhost:5173'
 
 const ENV_FILE = fileURLToPath(new URL('../.env', import.meta.url))
 if (existsSync(ENV_FILE)) process.loadEnvFile(ENV_FILE)
@@ -119,11 +122,30 @@ function decodeState(buffer) {
   }
 }
 
+class AllowedOriginWebSocket extends WebSocket {
+  constructor(url, protocols) {
+    if (protocols === undefined) {
+      super(url, { origin: ALLOWED_ORIGIN })
+    } else {
+      super(url, protocols, { origin: ALLOWED_ORIGIN })
+    }
+  }
+}
+
 function openClient(url, publicId, clientId) {
   const doc = new Y.Doc()
+  const token = signWsToken(
+    {
+      userId: 1,
+      room: publicId,
+      expiresAt: Math.floor(Date.now() / 1000) + 3600,
+    },
+    TOKEN_SECRET,
+  )
   const provider = new WebsocketProvider(url, publicId, doc, {
     disableBc: true,
-    WebSocketPolyfill: WebSocket,
+    WebSocketPolyfill: AllowedOriginWebSocket,
+    params: { token },
     maxBackoffTime: 500,
   })
   return { doc, provider, text: doc.getText('code'), clientId, publicId }
@@ -163,6 +185,8 @@ async function startServer(db, logErrors) {
   const store = createMysqlStore(db)
   const server = createSyncServer({
     store,
+    tokenSecret: TOKEN_SECRET,
+    allowedOrigins: [ALLOWED_ORIGIN],
     host: '127.0.0.1',
     port: 0,
     shutdownTimeoutMs: 2000,
