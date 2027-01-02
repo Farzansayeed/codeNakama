@@ -23,27 +23,19 @@ const userColors = [
   { color: '#1be7ff', light: '#1be7ff33' },
 ]
 
-// Read the room from the URL, e.g. /?room=demo. Missing means "main".
-function getRoomName() {
-  const room = new URLSearchParams(window.location.search).get('room')
-  return room?.trim() || 'main'
+function getDisplayName(cursorName) {
+  const name = cursorName?.trim() || new URLSearchParams(window.location.search).get('name')?.trim()
+  return name || 'Guest'
 }
 
-// A random display name and colour for this tab (?name=Alice overrides the name).
-function getUser() {
-  const name = new URLSearchParams(window.location.search).get('name')?.trim()
-  const picked = userColors[Math.floor(Math.random() * userColors.length)]
-  return {
-    name: name || `Guest ${Math.floor(1000 + Math.random() * 9000)}`,
-    ...picked,
-  }
-}
-
-const PythonEditor = forwardRef(function PythonEditor(_props, ref) {
+const PythonEditor = forwardRef(function PythonEditor({ roomId, cursorName, onStatus }, ref) {
   // React will place the editor's DOM inside this div.
   const editorRef = useRef(null)
   // The live CodeMirror view, so App can read the code when Run is clicked.
   const viewRef = useRef(null)
+  // Keep the latest callback without reconnecting when it changes.
+  const onStatusRef = useRef(onStatus)
+  onStatusRef.current = onStatus
 
   useImperativeHandle(
     ref,
@@ -63,11 +55,27 @@ const PythonEditor = forwardRef(function PythonEditor(_props, ref) {
       const ytext = ydoc.getText('code')
 
       // The provider keeps this Y.Doc in sync with the room on sync-server.
-      const provider = new WebsocketProvider(SERVER_URL, getRoomName(), ydoc, {
+      const provider = new WebsocketProvider(SERVER_URL, roomId, ydoc, {
         disableBc: true, // send updates through sync-server, not directly between tabs
       })
       // Awareness shares small per-user info (name and colour) for cursors.
-      provider.awareness.setLocalStateField('user', getUser())
+      const picked = userColors[Math.floor(Math.random() * userColors.length)]
+      provider.awareness.setLocalStateField('user', {
+        name: getDisplayName(cursorName),
+        ...picked,
+      })
+
+      // The server publishes save progress as an awareness field on its own state.
+      function reportStatus() {
+        let saveStatus = null
+        for (const state of provider.awareness.getStates().values()) {
+          if (state && typeof state.saveStatus === 'string') saveStatus = state.saveStatus
+        }
+        onStatusRef.current?.({ connected: provider.wsconnected, saveStatus })
+      }
+      provider.on('status', reportStatus)
+      provider.awareness.on('change', reportStatus)
+      reportStatus()
 
       // UndoManager records only this tab's edits, not edits from other tabs.
       const undoManager = new Y.UndoManager(ytext)
@@ -81,6 +89,7 @@ const PythonEditor = forwardRef(function PythonEditor(_props, ref) {
           python(), // Python syntax highlighting and indentation
           oneDark, // dark colour theme
           // Connect CodeMirror to the shared text and show other users' cursors.
+          // Awareness states without a cursor (like the server's saveStatus) are ignored.
           yCollab(ytext, provider.awareness, { undoManager }),
           // Send Ctrl/Cmd+Z and redo to Yjs instead of CodeMirror's own history.
           Prec.highest(keymap.of(yUndoManagerKeymap)),
@@ -92,6 +101,8 @@ const PythonEditor = forwardRef(function PythonEditor(_props, ref) {
       // Remove the old editor and connection when the component unmounts.
       cleanup = () => {
         viewRef.current = null
+        provider.off('status', reportStatus)
+        provider.awareness.off('change', reportStatus)
         view.destroy()
         provider.destroy()
         undoManager.destroy()
@@ -103,7 +114,7 @@ const PythonEditor = forwardRef(function PythonEditor(_props, ref) {
       clearTimeout(timer)
       cleanup()
     }
-  }, [])
+  }, [roomId, cursorName])
 
   return <div ref={editorRef} className="editor" />
 })

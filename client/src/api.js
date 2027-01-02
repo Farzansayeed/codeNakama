@@ -51,3 +51,15 @@ export function logout() {
 export function me() {
   return request('/api/me')
 }
+
+export function listRooms() {
+  return request('/api/rooms')
+}
+
+export function createRoom(name) {
+  return request('/api/rooms', { method: 'POST', body: { name } })
+}
+
+export function joinRoom(publicId) {
+  return request('/api/rooms/join', { method: 'POST', body: { publicId } })
+}
